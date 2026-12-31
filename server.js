@@ -14,6 +14,7 @@ const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
+const APP_VERSION = '0.6.2';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -127,11 +128,34 @@ function safeCommunity(c) {
     checkedAt: c.checkedAt || null, error: c.error || null };
 }
 async function vk(method, token, params = {}) {
-  const url = new URL(`https://api.vk.com/method/${method}`);
-  for (const [k,v] of Object.entries({ ...params, access_token: token, v: VK_API_VERSION })) url.searchParams.set(k, String(v));
-  const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
-  const data = await response.json();
-  if (data.error) throw new Error(data.error.error_msg || 'Ошибка VK API');
+  // Send access_token in the POST body, never in the URL (URLs are commonly logged by proxies).
+  const endpoint = `https://api.vk.com/method/${method}`;
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries({ ...params, access_token: token, v: VK_API_VERSION })) body.set(k, String(v));
+  let response;
+  try {
+    response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body, signal: AbortSignal.timeout(15000) });
+  } catch (error) {
+    const e = new Error(`Не удалось связаться с VK API (${error.name === 'TimeoutError' ? 'тайм-аут 15 секунд' : 'сетевая ошибка'}).`);
+    e.code = 'VK_NETWORK_ERROR'; throw e;
+  }
+  let data;
+  try { data = await response.json(); }
+  catch { const e = new Error(`VK API вернул не JSON (HTTP ${response.status}).`); e.code = 'VK_INVALID_RESPONSE'; throw e; }
+  if (!response.ok) { const e = new Error(`VK API: HTTP ${response.status}.`); e.code = `VK_HTTP_${response.status}`; throw e; }
+  if (data.error) {
+    const code = Number(data.error.error_code) || 0;
+    const message = String(data.error.error_msg || 'Неизвестная ошибка VK API').replace(/[\r\n]+/g, ' ').slice(0, 240);
+    const e = new Error(`VK API ошибка ${code || 'без кода'}: ${message}`);
+    e.code = code ? `VK_${code}` : 'VK_API_ERROR';
+    e.vkCode = code;
+    throw e;
+  }
+  if (!Object.prototype.hasOwnProperty.call(data, 'response')) {
+    const e = new Error('VK API ответил без поля response. Проверь тип токена и права доступа.');
+    e.code = 'VK_EMPTY_RESPONSE'; throw e;
+  }
   return data.response;
 }
 
@@ -227,13 +251,17 @@ async function runAnalyticsSync() {
   } finally { analyticsInProgress = false; }
 }
 function parseGroup(url) {
-  let u; try { u = new URL(url); } catch { throw new Error('Укажи корректную ссылку на сообщество VK'); }
-  if (!/(^|\.)vk\.com$/i.test(u.hostname)) throw new Error('Ссылка должна вести на vk.com');
-  const slug = u.pathname.split('/').filter(Boolean)[0];
-  if (!slug || ['id', 'club', 'public'].includes(slug.toLowerCase())) throw new Error('Не удалось определить адрес сообщества из ссылки');
-  return slug;
+  let u; try { u = new URL(url); } catch { throw new Error('Укажи полную ссылку на сообщество, например https://vk.com/community'); }
+  const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+  if (!['vk.com', 'vk.ru'].includes(host)) throw new Error('Ссылка должна вести на vk.com или vk.ru');
+  const first = decodeURIComponent(u.pathname.split('/').filter(Boolean)[0] || '');
+  if (!first || ['feed', 'video', 'photo', 'groups', 'id'].includes(first.toLowerCase())) throw new Error('Не удалось определить адрес сообщества из ссылки. Нужна ссылка на саму группу, например https://vk.com/meowkyit');
+  const numeric = first.match(/^(?:club|public)(\d+)$/i);
+  if (numeric) return { lookup: numeric[1], slug: first };
+  if (/^id\d+$/i.test(first)) throw new Error('Это ссылка на личную страницу, а не на сообщество VK.');
+  return { lookup: first, slug: first };
 }
-app.get('/health', (_req, res) => res.json({ ok: true, app: 'kit-content-dispatcher', version: '0.6.1' }));
+app.get('/health', (_req, res) => res.json({ ok: true, app: 'kit-content-dispatcher', version: APP_VERSION }));
 app.get('/api/config', (_req, res) => res.json({ passwordConfigured: Boolean(SESSION_SECRET && ENCRYPTION_KEY && readUsers().users.length) }));
 app.get('/api/vkid/status', requireAuth, (_req, res) => res.json(safeVkIdStatus()));
 app.post('/api/vkid/disconnect', requireAdmin, (_req, res) => { writeVkId({ connected: false }); res.json({ ok: true }); });
@@ -318,17 +346,25 @@ app.post('/api/communities', requireEditor, async (req, res) => {
     const url = String(req.body.url || '').trim(); const token = String(req.body.token || '').trim();
     if (!url || !token) return res.status(400).json({ error: 'Нужны ссылка на сообщество и API-токен VK.' });
     if (!ENCRYPTION_KEY || ENCRYPTION_KEY.length < 32) return res.status(503).json({ error: 'Не настроен ENCRYPTION_KEY на хостинге.' });
-    const slug = parseGroup(url);
-    const groups = await vk('groups.getById', token, { group_ids: slug });
-    const group = Array.isArray(groups) ? groups[0] : groups?.groups?.[0];
-    if (!group || !group.id) throw new Error('VK не вернул информацию о сообществе. Проверь ссылку и права токена.');
+    const parsed = parseGroup(url);
+    console.info(`[VK] add-community: validating ${parsed.slug}`);
+    const groups = await vk('groups.getById', token, { group_ids: parsed.lookup });
+    const group = Array.isArray(groups) ? groups[0] : (groups?.groups?.[0] || groups?.[0]);
+    if (!group || !group.id) {
+      const e = new Error('VK API не нашёл сообщество по этой ссылке. Проверь адрес группы и доступ токена.');
+      e.code = 'VK_GROUP_NOT_FOUND'; throw e;
+    }
     const db = readDb();
     if (db.communities.some(c => Number(c.groupId) === Number(group.id))) return res.status(409).json({ error: 'Это сообщество уже добавлено.' });
-    const item = { id: crypto.randomUUID(), name: group.name, url: `https://vk.com/${group.screen_name || slug}`, groupId: group.id,
+    const item = { id: crypto.randomUUID(), name: group.name, url: `https://vk.com/${group.screen_name || parsed.slug}`, groupId: group.id,
       token: encrypt(token), lastPostAt: null, lastPostText: '', queuedCount: 0, nextPostAt: null, checkedAt: null, error: null };
     db.communities.push(item); writeDb(db);
     res.status(201).json({ community: safeCommunity(item) });
-  } catch (e) { res.status(400).json({ error: e.message || 'Не удалось добавить сообщество' }); }
+  } catch (e) {
+    // Never log or return the submitted token. Keep diagnostics limited to method, code and safe message.
+    console.warn(`[VK] add-community failed (${e.code || 'APP_ERROR'}): ${String(e.message || 'unknown').slice(0, 240)}`);
+    res.status(400).json({ error: e.message || 'Не удалось добавить сообщество', code: e.code || 'APP_ERROR' });
+  }
 });
 app.delete('/api/communities/:id', requireEditor, (req, res) => {
   const db = readDb(); const before = db.communities.length; db.communities = db.communities.filter(c => c.id !== req.params.id);
@@ -376,6 +412,7 @@ async function runSync({ automatic = false } = {}) {
         results.push({ id: c.id, ok: true });
       } catch (e) {
         c.error = String(e.message || 'Ошибка VK API').slice(0, 300);
+        console.warn(`[VK] sync failed for group ${c.groupId} (${e.code || 'APP_ERROR'}): ${c.error}`);
         c.checkedAt = Date.now();
         results.push({ id: c.id, ok: false, error: c.error });
       }
@@ -414,7 +451,7 @@ app.post('/api/communities/:id/sync', requireEditor, async (req, res) => {
     writeDb(current);
     res.json({ community: safeCommunity(c) });
   } catch (e) {
-    c.error = String(e.message || 'Ошибка VK API').slice(0, 300); c.checkedAt = Date.now();
+    c.error = String(e.message || 'Ошибка VK API').slice(0, 300); console.warn(`[VK] sync failed for group ${c.groupId} (${e.code || 'APP_ERROR'}): ${c.error}`); c.checkedAt = Date.now();
     const current = readDb(); const index = current.communities.findIndex(x => x.id === c.id);
     if (index !== -1) current.communities[index] = { ...current.communities[index], ...c };
     writeDb(current); res.status(400).json({ error: c.error });
