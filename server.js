@@ -15,7 +15,7 @@ const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.6.3';
+const APP_VERSION = '0.6.4';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -23,6 +23,10 @@ const VK_API_CLIENT_ID = process.env.VK_API_CLIENT_ID || '';
 const VK_API_CLIENT_SECRET = process.env.VK_API_CLIENT_SECRET || '';
 const VK_API_REDIRECT_URI = process.env.VK_API_REDIRECT_URI || '';
 const VK_API_SCOPE = process.env.VK_API_SCOPE || 'wall,groups,stats,offline';
+// VK Callback API: one shared secret, plus per-community confirmation codes as JSON.
+const VK_CALLBACK_SECRET = process.env.VK_CALLBACK_SECRET || '';
+let VK_CALLBACK_CONFIRMATIONS = {};
+try { VK_CALLBACK_CONFIRMATIONS = JSON.parse(process.env.VK_CALLBACK_CONFIRMATIONS || '{}'); } catch { console.warn('[VK Callback] VK_CALLBACK_CONFIRMATIONS is not valid JSON; confirmation will fail.'); }
 const ANALYTICS_INTERVAL_HOURS = Math.max(6, Number(process.env.ANALYTICS_INTERVAL_HOURS) || 24);
 const oauthPending = new Map();
 let analyticsInProgress = false;
@@ -131,9 +135,44 @@ function bootstrapAdmin() {
 }
 function safeCommunity(c) {
   return { id: c.id, name: c.name, url: c.url, groupId: c.groupId, lastPostAt: c.lastPostAt || null,
-    lastPostText: c.lastPostText || '', queuedCount: c.queuedCount || 0, nextPostAt: c.nextPostAt || null,
+    lastPostText: c.lastPostText || '', lastPostSource: c.lastPostSource || null, queuedCount: c.queuedCount || 0, nextPostAt: c.nextPostAt || null,
     checkedAt: c.checkedAt || null, error: c.error || null };
 }
+function safeEqualText(a, b) {
+  const aa = Buffer.from(String(a || ''), 'utf8'); const bb = Buffer.from(String(b || ''), 'utf8');
+  return aa.length === bb.length && aa.length > 0 && crypto.timingSafeEqual(aa, bb);
+}
+// VK pushes new wall posts to this endpoint. No wall.get call or user token is needed.
+app.post('/vk/callback', (req, res) => {
+  const body = req.body || {};
+  const groupId = String(body.group_id || '');
+  if (!groupId || !VK_CALLBACK_SECRET || !safeEqualText(body.secret, VK_CALLBACK_SECRET)) {
+    return res.status(403).type('text').send('forbidden');
+  }
+  if (body.type === 'confirmation') {
+    const confirmation = VK_CALLBACK_CONFIRMATIONS[groupId];
+    if (!confirmation) return res.status(503).type('text').send('confirmation_not_configured');
+    return res.status(200).type('text').send(String(confirmation));
+  }
+  if (body.type === 'wall_post_new') {
+    const db = readDb();
+    const community = db.communities.find(c => Number(c.groupId) === Number(groupId));
+    if (community) {
+      const post = body.object && (body.object.post || body.object);
+      const dateMs = Number(post?.date) > 0 ? Number(post.date) * 1000 : Date.now();
+      // Do not move the saved date backwards if VK retries an older event.
+      if (!community.lastPostAt || dateMs >= community.lastPostAt) {
+        community.lastPostAt = dateMs;
+        community.lastPostText = String(post?.text || '').slice(0, 180);
+        community.lastPostSource = 'callback';
+      }
+      community.checkedAt = Date.now();
+      community.error = null;
+      writeDb(db);
+    }
+  }
+  return res.status(200).type('text').send('ok');
+});
 async function vk(method, token, params = {}) {
   // Send access_token in the POST body, never in the URL (URLs are commonly logged by proxies).
   const endpoint = `https://api.vk.com/method/${method}`;
@@ -416,7 +455,7 @@ app.post('/api/communities', requireEditor, async (req, res) => {
     const db = readDb();
     if (db.communities.some(c => Number(c.groupId) === Number(group.id))) return res.status(409).json({ error: 'Это сообщество уже добавлено.' });
     const item = { id: crypto.randomUUID(), name: group.name, url: `https://vk.com/${group.screen_name || parsed.slug}`, groupId: group.id,
-      token: encrypt(token), lastPostAt: null, lastPostText: '', queuedCount: 0, nextPostAt: null, checkedAt: null, error: null };
+      token: encrypt(token), lastPostAt: null, lastPostText: '', lastPostSource: null, queuedCount: 0, nextPostAt: null, checkedAt: null, error: null };
     db.communities.push(item); writeDb(db);
     res.status(201).json({ community: safeCommunity(item) });
   } catch (e) {
