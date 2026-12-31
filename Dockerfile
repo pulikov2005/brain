@@ -1,21 +1,20 @@
 FROM node:22-alpine
 
-WORKDIR /app
+WORKDIR /build
 
 COPY package.json ./
 
-RUN npm install --omit=dev
-
-COPY . .
+RUN npm install --omit=dev --prefix /opt/kit-deps
 
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV DATA_DIR=/app/data
+ENV NODE_PATH=/opt/kit-deps/node_modules
 
-RUN mkdir -p /app/data && chown -R node:node /app
+COPY . /app
 
-USER node
+RUN mkdir -p /app/data
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "npm install --omit=dev && npm start"]
+CMD ["node", "/app/server.js"]
