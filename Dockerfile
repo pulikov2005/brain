@@ -1,19 +1,21 @@
 FROM node:22-alpine
 
-WORKDIR /build
+RUN mkdir -p /opt/kit-deps /app/data
+
+WORKDIR /opt/kit-deps
 
 COPY package.json ./
 
-RUN npm install --omit=dev --prefix /opt/kit-deps
+RUN npm install --omit=dev
 
+ENV NODE_PATH=/opt/kit-deps/node_modules
 ENV NODE_ENV=production
 ENV PORT=3000
 ENV DATA_DIR=/app/data
-ENV NODE_PATH=/opt/kit-deps/node_modules
 
-COPY . /app
+WORKDIR /app
 
-RUN mkdir -p /app/data
+COPY . .
 
 EXPOSE 3000
 
