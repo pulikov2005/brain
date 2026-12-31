@@ -9,15 +9,20 @@ const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'communities.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const VKID_FILE = path.join(DATA_DIR, 'vkid.json');
+const VKAPI_FILE = path.join(DATA_DIR, 'vkapi.json');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'analytics.json');
 const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.6.2';
+const APP_VERSION = '0.6.3';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
+const VK_API_CLIENT_ID = process.env.VK_API_CLIENT_ID || '';
+const VK_API_CLIENT_SECRET = process.env.VK_API_CLIENT_SECRET || '';
+const VK_API_REDIRECT_URI = process.env.VK_API_REDIRECT_URI || '';
+const VK_API_SCOPE = process.env.VK_API_SCOPE || 'wall,groups,stats,offline';
 const ANALYTICS_INTERVAL_HOURS = Math.max(6, Number(process.env.ANALYTICS_INTERVAL_HOURS) || 24);
 const oauthPending = new Map();
 let analyticsInProgress = false;
@@ -51,6 +56,8 @@ function writeJsonFile(file, data) {
 }
 function readVkId() { return readJsonFile(VKID_FILE, { connected: false }); }
 function writeVkId(data) { writeJsonFile(VKID_FILE, data); }
+function readVkApiAuth() { return readJsonFile(VKAPI_FILE, { connected: false }); }
+function writeVkApiAuth(data) { writeJsonFile(VKAPI_FILE, data); }
 function readAnalytics() { const d = readJsonFile(ANALYTICS_FILE, { snapshots: [] }); return Array.isArray(d.snapshots) ? d : { snapshots: [] }; }
 function writeAnalytics(data) { writeJsonFile(ANALYTICS_FILE, data); }
 function keyBytes() {
@@ -210,6 +217,30 @@ async function getVkIdAccessToken() {
   if (record.expiresAt && record.expiresAt < Date.now() + 60000) return refreshVkIdToken(record);
   try { return decrypt(record.accessToken); } catch { throw new Error('Не удалось расшифровать VK ID-токен. Проверь ENCRYPTION_KEY.'); }
 }
+function vkApiOAuthConfigured() {
+  return Boolean(VK_API_CLIENT_ID && VK_API_CLIENT_SECRET && VK_API_REDIRECT_URI && /^https:\/\//i.test(VK_API_REDIRECT_URI));
+}
+function safeVkApiStatus() {
+  const d = readVkApiAuth();
+  const expired = Boolean(d.expiresAt && d.expiresAt <= Date.now());
+  return { configured: vkApiOAuthConfigured(), connected: Boolean(d.connected && d.accessToken && !expired),
+    expired, userId: d.userId || null, connectedAt: d.connectedAt || null, expiresAt: d.expiresAt || null,
+    lastAnalyticsAt, intervalHours: ANALYTICS_INTERVAL_HOURS };
+}
+async function exchangeVkApiCode(code) {
+  const endpoint = new URL('https://oauth.vk.com/access_token');
+  for (const [k,v] of Object.entries({ client_id: VK_API_CLIENT_ID, client_secret: VK_API_CLIENT_SECRET, redirect_uri: VK_API_REDIRECT_URI, code })) endpoint.searchParams.set(k, v);
+  const response = await fetch(endpoint, { method: 'GET', signal: AbortSignal.timeout(20000) });
+  let data; try { data = await response.json(); } catch { throw new Error('VK OAuth вернул некорректный ответ при обмене code на токен.'); }
+  if (!response.ok || data.error || !data.access_token) throw new Error(String(data.error_description || data.error || 'VK не выдал пользовательский API-токен').slice(0, 240));
+  return data;
+}
+async function getVkApiUserToken() {
+  const record = readVkApiAuth();
+  if (!record.connected || !record.accessToken) { const e = new Error('Для синхронизации стены подключи пользовательский VK API в разделе «Аналитика VK».'); e.code = 'VK_USER_AUTH_REQUIRED'; throw e; }
+  if (record.expiresAt && record.expiresAt <= Date.now()) { const e = new Error('Срок пользовательского VK API-токена истёк. Переподключи VK в разделе «Аналитика VK».'); e.code = 'VK_USER_TOKEN_EXPIRED'; throw e; }
+  try { return decrypt(record.accessToken); } catch { const e = new Error('Не удалось расшифровать пользовательский VK API-токен. Проверь ENCRYPTION_KEY.'); e.code = 'VK_TOKEN_DECRYPT_FAILED'; throw e; }
+}
 function normalizeStats(groupId, row) {
   const visitors = row.visitors || {}; const reach = row.reach || {}; const activity = row.activity || {};
   return { groupId: Number(groupId), date: Number(row.period_from || row.period_to || 0) * 1000,
@@ -238,10 +269,10 @@ async function syncCommunityAnalytics(community, token) {
 }
 async function runAnalyticsSync() {
   if (analyticsInProgress) return { skipped: true };
-  const vkid = readVkId(); if (!vkid.connected || !vkid.accessToken) return { skipped: true, reason: 'VK ID не подключён' };
+  const vkapi = readVkApiAuth(); if (!vkapi.connected || !vkapi.accessToken) return { skipped: true, reason: 'Пользовательский VK API не подключён' };
   analyticsInProgress = true;
   try {
-    const token = await getVkIdAccessToken(); const communities = readDb().communities; const results = [];
+    const token = await getVkApiUserToken(); const communities = readDb().communities; const results = [];
     for (const community of communities) {
       try { const count = await syncCommunityAnalytics(community, token); results.push({ id: community.id, ok: true, rows: count }); }
       catch (e) { results.push({ id: community.id, ok: false, error: String(e.message || 'Ошибка статистики').slice(0,250) }); }
@@ -263,6 +294,34 @@ function parseGroup(url) {
 }
 app.get('/health', (_req, res) => res.json({ ok: true, app: 'kit-content-dispatcher', version: APP_VERSION }));
 app.get('/api/config', (_req, res) => res.json({ passwordConfigured: Boolean(SESSION_SECRET && ENCRYPTION_KEY && readUsers().users.length) }));
+app.get('/api/vkapi/status', requireAuth, (_req, res) => res.json(safeVkApiStatus()));
+app.post('/api/vkapi/disconnect', requireAdmin, (_req, res) => { writeVkApiAuth({ connected: false }); res.json({ ok: true }); });
+app.get('/api/vkapi/start', requireAdmin, (req, res) => {
+  if (!vkApiOAuthConfigured()) return res.status(503).send('Для пользовательского VK API задайте VK_API_CLIENT_ID, VK_API_CLIENT_SECRET и VK_API_REDIRECT_URI.');
+  const state = crypto.randomBytes(32).toString('base64url');
+  oauthPending.set(`vkapi:${state}`, { userId: req.user.id, createdAt: Date.now() });
+  for (const [key, value] of oauthPending) if (Date.now() - value.createdAt > 10 * 60 * 1000) oauthPending.delete(key);
+  const url = new URL('https://oauth.vk.com/authorize');
+  for (const [k,v] of Object.entries({ client_id: VK_API_CLIENT_ID, display: 'page', redirect_uri: VK_API_REDIRECT_URI, scope: VK_API_SCOPE, response_type: 'code', state, v: VK_API_VERSION })) url.searchParams.set(k, v);
+  res.redirect(url.toString());
+});
+app.get('/auth/vkapi/callback', async (req, res) => {
+  try {
+    const { code, state, error, error_description: errorDescription } = req.query;
+    if (error) throw new Error(String(errorDescription || error));
+    const key = `vkapi:${String(state || '')}`; const pending = oauthPending.get(key); oauthPending.delete(key);
+    if (!pending || Date.now() - pending.createdAt > 10 * 60 * 1000) throw new Error('Сессия VK API авторизации истекла. Начни подключение заново.');
+    if (!code) throw new Error('VK не вернул authorization code.');
+    const tokens = await exchangeVkApiCode(String(code)); const expiresIn = Number(tokens.expires_in) || 0;
+    writeVkApiAuth({ connected: true, userId: tokens.user_id || null, accessToken: encrypt(tokens.access_token), connectedAt: Date.now(),
+      expiresAt: expiresIn > 0 ? Date.now() + expiresIn * 1000 : null, scope: VK_API_SCOPE, connectedBy: pending.userId });
+    console.info(`[VK API] user authorization connected${tokens.user_id ? ` for user ${String(tokens.user_id).slice(0, 24)}` : ''}.`);
+    res.redirect('/?vkapi=connected');
+  } catch (e) {
+    console.warn('VK API OAuth callback failed:', String(e.message || 'unknown').slice(0, 240));
+    res.status(400).send(`<meta charset="utf-8"><title>КИТЬ — VK API</title><h2>Не удалось подключить VK API</h2><p>${String(e.message || 'Ошибка авторизации').replace(/[<>&"']/g, '')}</p><p><a href="/">Вернуться в КИТЬ</a></p>`);
+  }
+});
 app.get('/api/vkid/status', requireAuth, (_req, res) => res.json(safeVkIdStatus()));
 app.post('/api/vkid/disconnect', requireAdmin, (_req, res) => { writeVkId({ connected: false }); res.json({ ok: true }); });
 app.get('/api/vkid/start', requireAdmin, (req, res) => {
@@ -299,7 +358,7 @@ app.get('/api/analytics', requireAuth, (_req, res) => {
   const db = readAnalytics(); const communities = readDb().communities;
   const names = Object.fromEntries(communities.map(c => [Number(c.groupId), c.name]));
   const snapshots = db.snapshots.slice(-500).map(s => ({ ...s, communityName: names[s.groupId] || s.communityName }));
-  res.json({ snapshots, vkid: safeVkIdStatus(), inProgress: analyticsInProgress });
+  res.json({ snapshots, vkapi: safeVkApiStatus(), vkid: safeVkIdStatus(), inProgress: analyticsInProgress });
 });
 app.post('/api/analytics/sync', requireEditor, async (_req, res) => {
   try { const result = await runAnalyticsSync(); if (result.skipped) return res.status(409).json({ error: result.reason || 'Синхронизация аналитики уже выполняется.' }); res.json(result); }
@@ -372,7 +431,8 @@ app.delete('/api/communities/:id', requireEditor, (req, res) => {
   writeDb(db); res.json({ ok: true });
 });
 async function syncCommunity(c) {
-  const token = decrypt(c.token);
+  // wall.get accepts user/service authorization, not a community token.
+  const token = await getVkApiUserToken();
   const ownerId = -Math.abs(Number(c.groupId));
   // Fetch two newest own posts so a pinned post does not hide the latest regular post.
   const wall = await vk('wall.get', token, { owner_id: ownerId, count: 2, filter: 'owner' });
