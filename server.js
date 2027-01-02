@@ -12,7 +12,7 @@ const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.8.1';
+const APP_VERSION = '0.8.2';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -591,10 +591,38 @@ app.post('/api/communities', requireEditor, async (req, res) => {
     res.status(400).json({ error: e.message || 'Не удалось добавить сообщество', code: e.code || 'APP_ERROR' });
   }
 });
+app.get('/api/communities/:id/backup', requireEditor, (req, res) => {
+  const community = readDb().communities.find(c => c.id === req.params.id);
+  if (!community) return res.status(404).json({ error: 'Сообщество не найдено' });
+  const events = sql.prepare('SELECT payload_json FROM events WHERE group_id = ? ORDER BY id').all(Number(community.groupId))
+    .map(row => { try { return JSON.parse(row.payload_json); } catch { return null; } }).filter(Boolean);
+  const analytics = readAnalytics();
+  const snapshots = analytics.snapshots.filter(x => Number(x.groupId) === Number(community.groupId));
+  // Export does not include access tokens or other credentials.
+  const backup = { format: 'kit-community-backup', version: 1, exportedAt: new Date().toISOString(),
+    community: { id: community.id, name: community.name, url: community.url, groupId: community.groupId }, events, analyticsSnapshots: snapshots };
+  const filename = `kit-community-${community.groupId}-backup-${new Date().toISOString().slice(0,10)}.json`;
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename=\"${filename}\"`);
+  res.send(JSON.stringify(backup, null, 2));
+});
 app.delete('/api/communities/:id', requireEditor, (req, res) => {
-  const db = readDb(); const before = db.communities.length; db.communities = db.communities.filter(c => c.id !== req.params.id);
-  if (db.communities.length === before) return res.status(404).json({ error: 'Сообщество не найдено' });
-  writeDb(db); res.json({ ok: true });
+  const db = readDb();
+  const community = db.communities.find(c => c.id === req.params.id);
+  if (!community) return res.status(404).json({ error: 'Сообщество не найдено' });
+  const groupId = Number(community.groupId);
+  const analytics = readAnalytics();
+  const removedSnapshots = analytics.snapshots.filter(x => Number(x.groupId) === groupId).length;
+  let removedEvents = 0;
+  const removeTx = sql.transaction(() => {
+    removedEvents = sql.prepare('DELETE FROM events WHERE group_id = ?').run(groupId).changes;
+    analytics.snapshots = analytics.snapshots.filter(x => Number(x.groupId) !== groupId);
+    writeAnalytics(analytics);
+    db.communities = db.communities.filter(c => c.id !== req.params.id);
+    writeDb(db);
+  });
+  removeTx();
+  res.json({ ok: true, deleted: { communityId: community.id, groupId, events: removedEvents, analyticsSnapshots: removedSnapshots } });
 });
 async function syncCommunity(c) {
   // wall.get accepts user/service authorization, not a community token.
