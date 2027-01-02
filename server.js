@@ -12,7 +12,7 @@ const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.8.5';
+const APP_VERSION = '0.8.6';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -388,15 +388,42 @@ async function syncCommunityAnalytics(community, token) {
   writeAnalytics(db);
   return rows.length;
 }
+async function syncCommunityPosts(community, token) {
+  // Wall metrics are sampled over time; VK does not expose a guaranteed recommendation-source flag.
+  const ownerId = -Math.abs(Number(community.groupId));
+  const response = await vk('wall.get', token, { owner_id: ownerId, count: 100, filter: 'owner' });
+  const items = Array.isArray(response?.items) ? response.items : [];
+  const store = getData('post_tracking', { posts: [] });
+  const now = Date.now();
+  for (const post of items) {
+    const postId = Number(post.id); if (!postId) continue;
+    const key = `${community.groupId}:${postId}`;
+    let record = store.posts.find(x => x.key === key);
+    if (!record) { record = { key, groupId: Number(community.groupId), communityId: community.id, communityName: community.name, postId, date: Number(post.date || 0) * 1000, text: String(post.text || '').slice(0, 500), url: `https://vk.com/wall${ownerId}_${postId}`, samples: [] }; store.posts.push(record); }
+    const c = post.likes?.count, cm = post.comments?.count, r = post.reposts?.count, v = post.views?.count;
+    record.text = String(post.text || record.text || '').slice(0,500);
+    record.samples.push({ at: now, likes: Number.isFinite(c)?c:null, comments:Number.isFinite(cm)?cm:null, reposts:Number.isFinite(r)?r:null, views:Number.isFinite(v)?v:null });
+    // Keep every sample for recent posts; thin older history to one sample per day.
+    if (record.samples.length > 300) record.samples = record.samples.filter((x,i,a)=>i===0 || i===a.length-1 || new Date(x.at).toDateString()!==new Date(a[i-1].at).toDateString());
+  }
+  store.posts = store.posts.slice(-12000); setData('post_tracking', store);
+  return items.length;
+}
 async function runAnalyticsSync() {
   if (analyticsInProgress) return { skipped: true };
-  const vkapi = readVkApiAuth(); if (!vkapi.connected || !vkapi.accessToken) return { skipped: true, reason: 'Пользовательский VK API не подключён' };
   analyticsInProgress = true;
   try {
-    const token = await getVkApiUserToken(); const communities = readDb().communities; const results = [];
+    const communities = readDb().communities; const results = [];
     for (const community of communities) {
-      try { const count = await syncCommunityAnalytics(community, token); results.push({ id: community.id, ok: true, rows: count }); }
-      catch (e) { results.push({ id: community.id, ok: false, error: String(e.message || 'Ошибка статистики').slice(0,250) }); }
+      try {
+        if (!community.token) throw new Error('Для расширенной аналитики не добавлен индивидуальный VK API-токен.');
+        const token = decrypt(community.token);
+        let statsRows = 0, posts = 0, statsError = null;
+        try { statsRows = await syncCommunityAnalytics(community, token); } catch (e) { statsError = e.message; }
+        try { posts = await syncCommunityPosts(community, token); } catch (e) { statsError = [statsError, e.message].filter(Boolean).join(' · '); }
+        if (statsError && !statsRows && !posts) throw new Error(statsError);
+        results.push({ id: community.id, ok: true, rows: statsRows, posts, warning: statsError || null });
+      } catch (e) { results.push({ id: community.id, ok: false, error: String(e.message || 'Ошибка статистики').slice(0,250) }); }
     }
     lastAnalyticsAt = Date.now();
     return { results, lastAnalyticsAt };
@@ -563,6 +590,20 @@ app.get('/api/analytics/derived', requireAuth, (req, res) => {
   const total = byCommunity.reduce((a,c)=>({posts:a.posts+c.posts,comments:a.comments+c.comments,reposts:a.reposts+c.reposts,joins:a.joins+c.joins,leaves:a.leaves+c.leaves,netGrowth:a.netGrowth+c.netGrowth}),{posts:0,comments:0,reposts:0,joins:0,leaves:0,netGrowth:0});
   const dailyTotals = {}; for (const c of byCommunity) for (const [d,n] of Object.entries(c.daily)) dailyTotals[d]=(dailyTotals[d]||0)+n;
   res.json({days,from:cutoff,to:now,total,communities:byCommunity,daily:Object.entries(dailyTotals).sort((a,b)=>a[0].localeCompare(b[0])).map(([date,count])=>({date,count})),eventsAvailable:source.length,retainedEvents:eventCount.get()});
+});
+app.get('/api/analytics/posts', requireAuth, (req, res) => {
+  const store = getData('post_tracking', { posts: [] });
+  const groupId = req.query.groupId ? Number(req.query.groupId) : null;
+  const posts = store.posts.filter(p => groupId == null || Number(p.groupId) === groupId).map(p => {
+    const samples = p.samples || []; const first = samples[0] || {}; const last = samples[samples.length-1] || {};
+    const views = samples.filter(x => x.views != null); let peak = null;
+    for (let i=1;i<views.length;i++) { const delta = views[i].views - views[i-1].views; if (!peak || delta > peak.delta) peak = { delta, at: views[i].at, intervalStart: views[i-1].at }; }
+    const ageHours = p.date ? Math.max(0, (Date.now()-p.date)/3600000) : null;
+    const er = last.views > 0 && last.likes != null && last.comments != null && last.reposts != null ? (last.likes+last.comments+last.reposts)/last.views*100 : null;
+    return { ...p, first, last, peak, er, ageHours, samples: samples.slice(-80) };
+  });
+  posts.sort((a,b)=>(b.last.likes||0)-(a.last.likes||0));
+  res.json({ posts: posts.slice(0,500), sampledAt: Date.now(), note: 'Резкий рост просмотров — индикатор всплеска, а не подтверждение попадания в рекомендации.' });
 });
 app.post('/api/analytics/sync', requireEditor, async (_req, res) => {
   try { const result = await runAnalyticsSync(); if (result.skipped) return res.status(409).json({ error: result.reason || 'Синхронизация аналитики уже выполняется.' }); res.json(result); }
