@@ -2,20 +2,17 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const Database = require('better-sqlite3');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
-const DB_FILE = path.join(DATA_DIR, 'communities.json');
-const USERS_FILE = path.join(DATA_DIR, 'users.json');
-const VKID_FILE = path.join(DATA_DIR, 'vkid.json');
-const VKAPI_FILE = path.join(DATA_DIR, 'vkapi.json');
-const ANALYTICS_FILE = path.join(DATA_DIR, 'analytics.json');
+const SQLITE_FILE = path.join(DATA_DIR, 'kit.db');
 const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.6.4';
+const APP_VERSION = '0.8.0';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -41,29 +38,120 @@ app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: false, limit: '10kb' }));
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
-function readDb() {
-  try { const data = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); return Array.isArray(data.communities) ? data : { communities: [] }; }
-  catch { return { communities: [] }; }
+// Единое хранилище v0.8. Старые JSON-файлы импортируются один раз и не удаляются.
+const sql = new Database(SQLITE_FILE);
+sql.pragma('journal_mode = WAL');
+sql.pragma('synchronous = NORMAL');
+sql.pragma('foreign_keys = ON');
+sql.pragma('busy_timeout = 5000');
+sql.exec(`
+  CREATE TABLE IF NOT EXISTS app_data (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_key TEXT NOT NULL,
+    group_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    event_at INTEGER,
+    community_id TEXT,
+    payload_json TEXT NOT NULL,
+    UNIQUE(group_id, event_key, event_type)
+  );
+  CREATE INDEX IF NOT EXISTS idx_events_received_at ON events(received_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_events_group_received ON events(group_id, received_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_events_type_received ON events(event_type, received_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_events_community_received ON events(community_id, received_at DESC);
+`);
+const getDataStmt = sql.prepare('SELECT value_json FROM app_data WHERE key = ?');
+const putDataStmt = sql.prepare(`INSERT INTO app_data(key,value_json,updated_at) VALUES(?,?,?)
+  ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`);
+function getData(key, fallback) {
+  const row = getDataStmt.get(key);
+  if (!row) return fallback;
+  try { return JSON.parse(row.value_json); } catch { return fallback; }
 }
-function writeDb(db) {
-  const tmp = DB_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, DB_FILE);
+function setData(key, value) { putDataStmt.run(key, JSON.stringify(value), Date.now()); }
+function importLegacyJson(key, filename) {
+  if (getDataStmt.get(key)) return;
+  const file = path.join(DATA_DIR, filename);
+  if (!fs.existsSync(file)) return;
+  try { setData(key, JSON.parse(fs.readFileSync(file, 'utf8'))); console.log(`[Storage] Imported ${filename} into SQLite.`); }
+  catch (error) { console.error(`[Storage] Could not import ${filename}: ${error.message}`); }
 }
-function readJsonFile(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+const eventInsert = sql.prepare(`INSERT OR IGNORE INTO events(event_key,group_id,event_type,received_at,event_at,community_id,payload_json)
+  VALUES(@event_key,@group_id,@event_type,@received_at,@event_at,@community_id,@payload_json)`);
+const eventCount = sql.prepare('SELECT COUNT(*) FROM events').pluck();
+const eventInsertTx = sql.transaction((event) => {
+  const result = eventInsert.run({ event_key: event.id, group_id: Number(event.groupId), event_type: event.type,
+    received_at: Number(event.receivedAt), event_at: Number(event.eventAt) || null, community_id: event.communityId || null,
+    payload_json: JSON.stringify(event) });
+  const stats = getData('event_stats', { totalReceived: 0, totalDuplicates: 0 });
+  if (result.changes) stats.totalReceived = (stats.totalReceived || 0) + 1;
+  else stats.totalDuplicates = (stats.totalDuplicates || 0) + 1;
+  setData('event_stats', stats);
+  return { inserted: Boolean(result.changes), stats };
+});
+function insertCallbackEvent(event) { return eventInsertTx(event); }
+function readDb() { const data = getData('communities', { communities: [] }); return Array.isArray(data.communities) ? data : { communities: [] }; }
+function writeDb(data) { setData('communities', data); }
+function readVkId() { return getData('vkid', { connected: false }); }
+function writeVkId(data) { setData('vkid', data); }
+function readVkApiAuth() { return getData('vkapi', { connected: false }); }
+function writeVkApiAuth(data) { setData('vkapi', data); }
+function readAnalytics() { const data = getData('analytics', { snapshots: [] }); return Array.isArray(data.snapshots) ? data : { snapshots: [] }; }
+function writeAnalytics(data) { setData('analytics', data); }
+function queryEvents({ since = null, groupId = null, type = null, limit = null, newestFirst = false } = {}) {
+  const where = []; const params = {};
+  if (since != null) { where.push('received_at >= @since'); params.since = Number(since); }
+  if (groupId != null) { where.push('group_id = @groupId'); params.groupId = Number(groupId); }
+  if (type != null) { where.push('event_type = @type'); params.type = String(type); }
+  let query = 'SELECT payload_json FROM events' + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY id ' + (newestFirst ? 'DESC' : 'ASC');
+  if (limit != null) { query += ' LIMIT @limit'; params.limit = Math.max(1, Number(limit)); }
+  return sql.prepare(query).all(params).map(row => { try { return JSON.parse(row.payload_json); } catch { return null; } }).filter(Boolean);
 }
-function writeJsonFile(file, data) {
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, file);
+function eventStoreStats() { return { totalStored: eventCount.get(), ...getData('event_stats', { totalReceived: 0, totalDuplicates: 0 }) }; }
+function readUsers() { const data = getData('users', { users: [] }); return Array.isArray(data.users) ? data : { users: [] }; }
+function writeUsers(data) { setData('users', data); }
+const migrateLegacy = sql.transaction(() => {
+  importLegacyJson('communities', 'communities.json');
+  importLegacyJson('users', 'users.json');
+  importLegacyJson('vkid', 'vkid.json');
+  importLegacyJson('vkapi', 'vkapi.json');
+  importLegacyJson('analytics', 'analytics.json');
+  if (!getDataStmt.get('event_stats')) {
+    const file = path.join(DATA_DIR, 'events.json');
+    if (fs.existsSync(file)) {
+      try {
+        const legacy = JSON.parse(fs.readFileSync(file, 'utf8'));
+        for (const event of (Array.isArray(legacy.events) ? legacy.events : [])) {
+          if (!event || !event.id || !event.groupId || !event.type) continue;
+          eventInsert.run({ event_key: event.id, group_id: Number(event.groupId), event_type: event.type,
+            received_at: Number(event.receivedAt) || Date.now(), event_at: Number(event.eventAt) || null,
+            community_id: event.communityId || null, payload_json: JSON.stringify(event) });
+        }
+        setData('event_stats', { totalReceived: legacy.totalReceived || 0, totalDuplicates: legacy.totalDuplicates || 0 });
+        console.log('[Storage] Imported events.json into SQLite.');
+      } catch (error) { console.error(`[Storage] Could not import events.json: ${error.message}`); }
+    }
+  }
+});
+migrateLegacy();
+
+function compactCallbackEvent(body, community) {
+  const object = body.object && typeof body.object === 'object' ? body.object : {};
+  const post = object.post && typeof object.post === 'object' ? object.post : object;
+  const eventAt = Number(post.date || object.date || 0) > 0 ? Number(post.date || object.date) * 1000 : Date.now();
+  const text = typeof post.text === 'string' ? post.text.slice(0, 500) : '';
+  const attachments = Array.isArray(post.attachments) ? post.attachments.slice(0, 12).map(a => ({ type: String(a.type || 'unknown').slice(0, 40) })) : [];
+  const eventId = String(body.event_id || '');
+  const fallback = crypto.createHash('sha256').update(JSON.stringify({ group_id: body.group_id, type: body.type, object })).digest('hex');
+  const counters = post && typeof post === 'object' ? (post.likes || post.comments || post.reposts || post.views ? { likes: Number(post.likes?.count) || null, comments: Number(post.comments?.count) || null, reposts: Number(post.reposts?.count) || null, views: Number(post.views?.count) || null } : {}) : {};
+  return { id: eventId || fallback, communityId: community?.id || null, communityName: community?.name || 'Неизвестное сообщество', groupId: Number(body.group_id), type: String(body.type || 'unknown'), eventAt, receivedAt: Date.now(), objectId: Number(object.id || post.id) || null, postId: Number(post.id) || null, text, attachments, counters, eventId: eventId || null };
 }
-function readVkId() { return readJsonFile(VKID_FILE, { connected: false }); }
-function writeVkId(data) { writeJsonFile(VKID_FILE, data); }
-function readVkApiAuth() { return readJsonFile(VKAPI_FILE, { connected: false }); }
-function writeVkApiAuth(data) { writeJsonFile(VKAPI_FILE, data); }
-function readAnalytics() { const d = readJsonFile(ANALYTICS_FILE, { snapshots: [] }); return Array.isArray(d.snapshots) ? d : { snapshots: [] }; }
-function writeAnalytics(data) { writeJsonFile(ANALYTICS_FILE, data); }
 function keyBytes() {
   if (!ENCRYPTION_KEY || ENCRYPTION_KEY.length < 32) throw new Error('ENCRYPTION_KEY must be at least 32 characters');
   return crypto.createHash('sha256').update(ENCRYPTION_KEY).digest();
@@ -106,15 +194,6 @@ function requireAuth(req, res, next) { if (!req.user) return res.status(401).jso
 function requireAdmin(req, res, next) { if (!req.user) return res.status(401).json({ error: 'Требуется авторизация' }); if (req.user.role !== 'admin') return res.status(403).json({ error: 'Недостаточно прав' }); next(); }
 function requireEditor(req, res, next) { if (!req.user) return res.status(401).json({ error: 'Требуется авторизация' }); if (!['admin','editor'].includes(req.user.role)) return res.status(403).json({ error: 'У вас права только на просмотр' }); next(); }
 
-function readUsers() {
-  try { const data = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8')); return Array.isArray(data.users) ? data : { users: [] }; }
-  catch { return { users: [] }; }
-}
-function writeUsers(db) {
-  const tmp = USERS_FILE + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, USERS_FILE);
-}
 function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
   return { salt, hash: crypto.scryptSync(password, salt, 64).toString('hex') };
 }
@@ -136,41 +215,44 @@ function bootstrapAdmin() {
 function safeCommunity(c) {
   return { id: c.id, name: c.name, url: c.url, groupId: c.groupId, lastPostAt: c.lastPostAt || null,
     lastPostText: c.lastPostText || '', lastPostSource: c.lastPostSource || null, queuedCount: c.queuedCount || 0, nextPostAt: c.nextPostAt || null,
-    checkedAt: c.checkedAt || null, error: c.error || null };
+    checkedAt: c.checkedAt || null, error: c.error || null, callbackLastEventAt: c.callbackLastEventAt || null, callbackLastEventType: c.callbackLastEventType || null, callbackEventCount: c.callbackEventCount || 0, callbackStatus: c.callbackStatus || 'waiting' };
 }
 function safeEqualText(a, b) {
   const aa = Buffer.from(String(a || ''), 'utf8'); const bb = Buffer.from(String(b || ''), 'utf8');
   return aa.length === bb.length && aa.length > 0 && crypto.timingSafeEqual(aa, bb);
 }
-// VK pushes new wall posts to this endpoint. No wall.get call or user token is needed.
+// VK Callback is the primary event source. It works without a user OAuth token.
 app.post('/vk/callback', (req, res) => {
   const body = req.body || {};
   const groupId = String(body.group_id || '');
-  if (!groupId || !VK_CALLBACK_SECRET || !safeEqualText(body.secret, VK_CALLBACK_SECRET)) {
-    return res.status(403).type('text').send('forbidden');
-  }
+  if (!groupId || !VK_CALLBACK_SECRET || !safeEqualText(body.secret, VK_CALLBACK_SECRET)) return res.status(403).type('text').send('forbidden');
   if (body.type === 'confirmation') {
     const confirmation = VK_CALLBACK_CONFIRMATIONS[groupId];
     if (!confirmation) return res.status(503).type('text').send('confirmation_not_configured');
     return res.status(200).type('text').send(String(confirmation));
   }
+  const db = readDb();
+  const community = db.communities.find(c => Number(c.groupId) === Number(groupId));
+  if (!community) return res.status(200).type('text').send('ok');
+  const event = compactCallbackEvent(body, community);
+  const saved = insertCallbackEvent(event);
+  if (!saved.inserted) return res.status(200).type('text').send('ok');
+  community.callbackLastEventAt = event.receivedAt;
+  community.callbackLastEventType = event.type;
+  community.callbackEventCount = (community.callbackEventCount || 0) + 1;
+  community.callbackStatus = 'active';
   if (body.type === 'wall_post_new') {
-    const db = readDb();
-    const community = db.communities.find(c => Number(c.groupId) === Number(groupId));
-    if (community) {
-      const post = body.object && (body.object.post || body.object);
-      const dateMs = Number(post?.date) > 0 ? Number(post.date) * 1000 : Date.now();
-      // Do not move the saved date backwards if VK retries an older event.
-      if (!community.lastPostAt || dateMs >= community.lastPostAt) {
-        community.lastPostAt = dateMs;
-        community.lastPostText = String(post?.text || '').slice(0, 180);
-        community.lastPostSource = 'callback';
-      }
-      community.checkedAt = Date.now();
-      community.error = null;
-      writeDb(db);
+    const post = body.object && (body.object.post || body.object);
+    const dateMs = Number(post?.date) > 0 ? Number(post.date) * 1000 : event.receivedAt;
+    if (!community.lastPostAt || dateMs >= community.lastPostAt) {
+      community.lastPostAt = dateMs;
+      community.lastPostText = String(post?.text || '').slice(0, 180);
+      community.lastPostSource = 'callback';
     }
   }
+  community.checkedAt = event.receivedAt;
+  // API sync errors are separate from Callback health; do not clear them here.
+  writeDb(db);
   return res.status(200).type('text').send('ok');
 });
 async function vk(method, token, params = {}) {
@@ -331,7 +413,8 @@ function parseGroup(url) {
   if (/^id\d+$/i.test(first)) throw new Error('Это ссылка на личную страницу, а не на сообщество VK.');
   return { lookup: first, slug: first };
 }
-app.get('/health', (_req, res) => res.json({ ok: true, app: 'kit-content-dispatcher', version: APP_VERSION }));
+app.get('/health', (_req, res) => res.json({ ok: true, app: 'kit-content-dispatcher', version: APP_VERSION, storage: 'sqlite', database: 'kit.db' }));
+app.get('/api/storage/status', requireAuth, (_req, res) => { const pageCount = sql.prepare('PRAGMA page_count').get().page_count; const pageSize = sql.prepare('PRAGMA page_size').get().page_size; res.json({ engine: 'SQLite', database: 'kit.db', sizeBytes: pageCount * pageSize, eventCount: eventCount.get(), retention: 'unlimited', journalMode: sql.pragma('journal_mode', { simple: true }) }); });
 app.get('/api/config', (_req, res) => res.json({ passwordConfigured: Boolean(SESSION_SECRET && ENCRYPTION_KEY && readUsers().users.length) }));
 app.get('/api/vkapi/status', requireAuth, (_req, res) => res.json(safeVkApiStatus()));
 app.post('/api/vkapi/disconnect', requireAdmin, (_req, res) => { writeVkApiAuth({ connected: false }); res.json({ ok: true }); });
@@ -398,6 +481,50 @@ app.get('/api/analytics', requireAuth, (_req, res) => {
   const names = Object.fromEntries(communities.map(c => [Number(c.groupId), c.name]));
   const snapshots = db.snapshots.slice(-500).map(s => ({ ...s, communityName: names[s.groupId] || s.communityName }));
   res.json({ snapshots, vkapi: safeVkApiStatus(), vkid: safeVkIdStatus(), inProgress: analyticsInProgress });
+});
+app.get('/api/events', requireAuth, (req, res) => {
+  const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+  const groupId = req.query.groupId ? Number(req.query.groupId) : null;
+  const type = req.query.type ? String(req.query.type) : null;
+  const since = req.query.since ? Number(req.query.since) : null;
+  res.json({ events: queryEvents({ groupId, type, since, limit, newestFirst: true }), ...eventStoreStats(), retention: 'unlimited' });
+});
+app.get('/api/callback/status', requireAuth, (_req, res) => {
+  res.json({ configured: Boolean(VK_CALLBACK_SECRET), communities: readDb().communities.map(c => ({ id: c.id, name: c.name, groupId: c.groupId, status: c.callbackStatus || 'waiting', lastEventAt: c.callbackLastEventAt || null, lastEventType: c.callbackLastEventType || null, eventCount: c.callbackEventCount || 0 })), ...eventStoreStats(), retention: 'unlimited' });
+});
+app.get('/api/analytics/events-summary', requireAuth, (req, res) => {
+  const days = Math.max(1, Math.min(365, Number(req.query.days) || 30));
+  const cutoff = Date.now() - days * 86400000;
+  const events = queryEvents({ since: cutoff });
+  const byType = {}; const byCommunity = {};
+  for (const e of events) { byType[e.type] = (byType[e.type] || 0) + 1; const k = e.communityId || String(e.groupId); byCommunity[k] = (byCommunity[k] || 0) + 1; }
+  res.json({ days, total: events.length, byType, byCommunity, publications: events.filter(e => e.type === 'wall_post_new').length, comments: events.filter(e => /^wall_reply_/.test(e.type)).length, joins: events.filter(e => e.type === 'group_join').length, leaves: events.filter(e => e.type === 'group_leave').length });
+});
+app.get('/api/analytics/derived', requireAuth, (req, res) => {
+  const days = Math.max(1, Math.min(365, Number(req.query.days) || 30));
+  const now = Date.now(); const cutoff = now - days * 86400000;
+  const communities = readDb().communities;
+  const source = queryEvents({ since: cutoff });
+  const byCommunity = communities.map(c => {
+    const events = source.filter(e => Number(e.groupId) === Number(c.groupId));
+    const posts = events.filter(e => e.type === 'wall_post_new').sort((a,b) => a.eventAt - b.eventAt);
+    const comments = events.filter(e => /^wall_reply_(new|edit|restore)$/.test(e.type)).length;
+    const reposts = events.filter(e => e.type === 'wall_repost').length;
+    const joins = events.filter(e => e.type === 'group_join').length;
+    const leaves = events.filter(e => e.type === 'group_leave').length;
+    const gaps = posts.slice(1).map((p,i) => Math.max(0, (p.eventAt - posts[i].eventAt) / 3600000));
+    const sortedGaps = [...gaps].sort((a,b)=>a-b);
+    const medianGapHours = sortedGaps.length ? (sortedGaps.length % 2 ? sortedGaps[(sortedGaps.length-1)/2] : (sortedGaps[sortedGaps.length/2-1]+sortedGaps[sortedGaps.length/2])/2) : null;
+    const avgGapHours = gaps.length ? gaps.reduce((a,b)=>a+b,0)/gaps.length : null;
+    const hours = {}; const daily = {};
+    for (const p of posts) { const d = new Date(p.eventAt); const key = d.toISOString().slice(0,10); daily[key]=(daily[key]||0)+1; const h=String(d.getHours()).padStart(2,'0'); hours[h]=(hours[h]||0)+1; }
+    const counters = posts.reduce((a,p)=>{ for (const k of ['likes','comments','reposts','views']) if (p.counters?.[k] != null) a[k] += p.counters[k]; return a; }, {likes:0,comments:0,reposts:0,views:0});
+    const knownCounters = Object.fromEntries(['likes','comments','reposts','views'].map(k=>[k,posts.some(p=>p.counters?.[k]!=null)]));
+    return { communityId:c.id, communityName:c.name, groupId:c.groupId, posts:posts.length, comments, reposts, joins, leaves, netGrowth:joins-leaves, avgGapHours, medianGapHours, hours, daily, counters, knownCounters, lastPublicationAt:posts.length?posts[posts.length-1].eventAt:null, recentPosts:posts.slice(-10).reverse().map(p=>({date:p.eventAt,text:p.text,postId:p.postId,attachments:p.attachments,counters:p.counters})) };
+  });
+  const total = byCommunity.reduce((a,c)=>({posts:a.posts+c.posts,comments:a.comments+c.comments,reposts:a.reposts+c.reposts,joins:a.joins+c.joins,leaves:a.leaves+c.leaves,netGrowth:a.netGrowth+c.netGrowth}),{posts:0,comments:0,reposts:0,joins:0,leaves:0,netGrowth:0});
+  const dailyTotals = {}; for (const c of byCommunity) for (const [d,n] of Object.entries(c.daily)) dailyTotals[d]=(dailyTotals[d]||0)+n;
+  res.json({days,from:cutoff,to:now,total,communities:byCommunity,daily:Object.entries(dailyTotals).sort((a,b)=>a[0].localeCompare(b[0])).map(([date,count])=>({date,count})),eventsAvailable:source.length,retainedEvents:eventCount.get()});
 });
 app.post('/api/analytics/sync', requireEditor, async (_req, res) => {
   try { const result = await runAnalyticsSync(); if (result.skipped) return res.status(409).json({ error: result.reason || 'Синхронизация аналитики уже выполняется.' }); res.json(result); }
