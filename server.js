@@ -12,7 +12,7 @@ const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.8.2';
+const APP_VERSION = '0.8.4';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -543,6 +543,24 @@ app.post('/api/login', (req, res) => {
 });
 app.post('/api/logout', (_req, res) => { res.setHeader('Set-Cookie', 'kit_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'); res.json({ ok: true }); });
 app.get('/api/me', (req, res) => res.json({ authenticated: Boolean(req.user), user: req.user || null }));
+app.put('/api/me/password', requireAuth, (req, res) => {
+  const currentPassword = String(req.body.currentPassword || '');
+  const newPassword = String(req.body.newPassword || '');
+  if (newPassword.length < 12) return res.status(400).json({ error: 'Новый пароль должен содержать минимум 12 символов.' });
+  if (newPassword.length > 256) return res.status(400).json({ error: 'Новый пароль слишком длинный.' });
+  const db = readUsers();
+  const user = db.users.find(u => u.id === req.user.id);
+  if (!user || !verifyPassword(currentPassword, user)) return res.status(401).json({ error: 'Текущий пароль указан неверно.' });
+  if (currentPassword === newPassword) return res.status(400).json({ error: 'Новый пароль должен отличаться от текущего.' });
+  const h = hashPassword(newPassword);
+  user.salt = h.salt;
+  user.passwordHash = h.hash;
+  user.passwordChangedAt = Date.now();
+  writeUsers(db);
+  const cookie = sign({ userId: user.id, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 });
+  res.setHeader('Set-Cookie', `kit_session=${cookie}; HttpOnly; SameSite=Strict; Path=/; Max-Age=604800${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`);
+  res.json({ ok: true });
+});
 app.get('/api/users', requireAdmin, (_req, res) => res.json({ users: readUsers().users.map(publicUser) }));
 app.post('/api/users', requireAdmin, (req, res) => {
   const username = String(req.body.username || '').trim(); const password = String(req.body.password || ''); const role = String(req.body.role || 'editor');
