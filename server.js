@@ -12,7 +12,7 @@ const APP_PASSWORD = process.env.ADMIN_PASSWORD;
 const SESSION_SECRET = process.env.SESSION_SECRET;
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY;
 const VK_API_VERSION = '5.199';
-const APP_VERSION = '0.8.4';
+const APP_VERSION = '0.8.5';
 const VKID_CLIENT_ID = process.env.VKID_CLIENT_ID || '';
 const VKID_REDIRECT_URI = process.env.VKID_REDIRECT_URI || '';
 const VKID_SCOPE = process.env.VKID_SCOPE || 'vkid.personal_info';
@@ -402,16 +402,54 @@ async function runAnalyticsSync() {
     return { results, lastAnalyticsAt };
   } finally { analyticsInProgress = false; }
 }
-function parseGroup(url) {
-  let u; try { u = new URL(url); } catch { throw new Error('Укажи полную ссылку на сообщество, например https://vk.com/community'); }
+function parseGroup(input) {
+  const raw = String(input || '').trim();
+  // Accept a numeric group ID and VK's club/public forms without requiring a URL.
+  const direct = raw.match(/^(?:(?:club|public))?(\d+)$/i);
+  if (direct) return { lookup: direct[1], slug: `public${direct[1]}`, numericId: Number(direct[1]) };
+  let u;
+  try { u = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`); }
+  catch { throw new Error('Вставь ссылку на сообщество VK или его числовой ID.'); }
   const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
   if (!['vk.com', 'vk.ru'].includes(host)) throw new Error('Ссылка должна вести на vk.com или vk.ru');
   const first = decodeURIComponent(u.pathname.split('/').filter(Boolean)[0] || '');
-  if (!first || ['feed', 'video', 'photo', 'groups', 'id'].includes(first.toLowerCase())) throw new Error('Не удалось определить адрес сообщества из ссылки. Нужна ссылка на саму группу, например https://vk.com/meowkyit');
+  if (!first || ['feed', 'video', 'photo', 'groups'].includes(first.toLowerCase())) throw new Error('Не удалось определить адрес сообщества. Вставь ссылку непосредственно на страницу группы.');
   const numeric = first.match(/^(?:club|public)(\d+)$/i);
-  if (numeric) return { lookup: numeric[1], slug: first };
+  if (numeric) return { lookup: numeric[1], slug: first, numericId: Number(numeric[1]) };
   if (/^id\d+$/i.test(first)) throw new Error('Это ссылка на личную страницу, а не на сообщество VK.');
-  return { lookup: first, slug: first };
+  return { lookup: first, slug: first, numericId: null };
+}
+
+async function resolvePublicVkCommunity(slug) {
+  // Public VK page metadata lets us resolve a custom short address without an API token.
+  // VK may change its markup or block server requests; fail clearly instead of inventing an ID/name.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const response = await fetch(`https://vk.com/${encodeURIComponent(slug)}`, {
+      redirect: 'follow', signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; KIT-CommunityResolver/1.0)', 'Accept': 'text/html,application/xhtml+xml' }
+    });
+    if (!response.ok) throw new Error(`VK не открыл страницу сообщества (HTTP ${response.status}).`);
+    const html = await response.text();
+    const titleMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)/i)
+      || html.match(/<title[^>]*>([^<]+)<\/title>/i);
+    const decode = value => String(value || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&nbsp;/g, ' ').trim();
+    const name = decode(titleMatch?.[1]).replace(/\s*[|—-]\s*ВКонтакте\s*$/i, '').trim();
+    const idPatterns = [
+      /["'](?:group_id|public_id|groupId|publicId)["']\s*:\s*["']?(\d+)/i,
+      /(?:group_id|public_id|groupId|publicId)\s*[=:]\s*["']?(\d+)/i,
+      /(?:club|public)(\d+)/i
+    ];
+    let groupId = null;
+    for (const re of idPatterns) { const m = html.match(re); if (m) { groupId = Number(m[1]); break; } }
+    if (!groupId || !Number.isSafeInteger(groupId) || groupId <= 0) throw new Error('VK открыл ссылку, но не удалось определить числовой ID сообщества. Попробуй ссылку вида https://vk.com/public123456 или добавь API-токен.');
+    if (!name || /вконтакте/i.test(name) && name.length < 12) throw new Error('Не удалось получить название сообщества со страницы VK. Попробуй позже или добавь API-токен.');
+    return { id: groupId, name, screen_name: slug };
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('VK не ответил за 12 секунд. Попробуй ещё раз или используй числовую ссылку.');
+    throw e;
+  } finally { clearTimeout(timer); }
 }
 app.get('/health', (_req, res) => res.json({ ok: true, app: 'kit-content-dispatcher', version: APP_VERSION, storage: 'sqlite', database: 'kit.db' }));
 app.get('/api/storage/status', requireAuth, (_req, res) => { const pageCount = sql.prepare('PRAGMA page_count').get().page_count; const pageSize = sql.prepare('PRAGMA page_size').get().page_size; res.json({ engine: 'SQLite', database: 'kit.db', sizeBytes: pageCount * pageSize, eventCount: eventCount.get(), retention: 'unlimited', journalMode: sql.pragma('journal_mode', { simple: true }) }); });
@@ -597,9 +635,12 @@ app.post('/api/communities', requireEditor, async (req, res) => {
       group = Array.isArray(groups) ? groups[0] : (groups?.groups?.[0] || groups?.[0]);
       if (!group || !group.id) { const e = new Error('VK API не нашёл сообщество по этой ссылке. Проверь адрес группы и токен.'); e.code = 'VK_GROUP_NOT_FOUND'; throw e; }
     } else {
-      const numeric = parsed.lookup.match(/^(?:club|public)?(\d+)$/i);
-      if (!numeric) return res.status(400).json({ error: 'Без API-токена укажи числовую ссылку вида https://vk.com/club123456 или public123456. Либо добавь токен позже в настройках сообщества.' });
-      group = { id: Number(numeric[1]), name: `Сообщество ${numeric[1]}`, screen_name: parsed.slug };
+      if (parsed.numericId) {
+        // Numeric VK links have a known group ID; keep a neutral fallback name until metadata is available.
+        group = { id: parsed.numericId, name: `Сообщество ${parsed.numericId}`, screen_name: parsed.slug };
+      } else {
+        group = await resolvePublicVkCommunity(parsed.slug);
+      }
     }
     const db = readDb();
     if (db.communities.some(c => Number(c.groupId) === Number(group.id))) return res.status(409).json({ error: 'Это сообщество уже добавлено.' });

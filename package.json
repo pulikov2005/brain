@@ -1,6 +1,6 @@
 {
   "name": "kit-content-dispatcher",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "private": true,
   "description": "КИТЬ — приватный VK content dashboard with SQLite storage",
   "main": "server.js",
