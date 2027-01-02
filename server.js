@@ -215,7 +215,7 @@ function bootstrapAdmin() {
 function safeCommunity(c) {
   return { id: c.id, name: c.name, url: c.url, groupId: c.groupId, lastPostAt: c.lastPostAt || null,
     lastPostText: c.lastPostText || '', lastPostSource: c.lastPostSource || null, queuedCount: c.queuedCount || 0, nextPostAt: c.nextPostAt || null,
-    checkedAt: c.checkedAt || null, error: c.error || null, callbackLastEventAt: c.callbackLastEventAt || null, callbackLastEventType: c.callbackLastEventType || null, callbackEventCount: c.callbackEventCount || 0, callbackStatus: c.callbackStatus || 'waiting' };
+    checkedAt: c.checkedAt || null, error: c.error || null, callbackLastEventAt: c.callbackLastEventAt || null, callbackLastEventType: c.callbackLastEventType || null, callbackEventCount: c.callbackEventCount || 0, callbackStatus: c.callbackStatus || 'waiting', tokenConfigured: Boolean(c.token || c.tokenConfigured) };
 }
 function safeEqualText(a, b) {
   const aa = Buffer.from(String(a || ''), 'utf8'); const bb = Buffer.from(String(b || ''), 'utf8');
@@ -569,27 +569,44 @@ app.get('/api/communities', (_req, res) => res.json({ communities: readDb().comm
 app.post('/api/communities', requireEditor, async (req, res) => {
   try {
     const url = String(req.body.url || '').trim(); const token = String(req.body.token || '').trim();
-    if (!url || !token) return res.status(400).json({ error: 'Нужны ссылка на сообщество и API-токен VK.' });
-    if (!ENCRYPTION_KEY || ENCRYPTION_KEY.length < 32) return res.status(503).json({ error: 'Не настроен ENCRYPTION_KEY на хостинге.' });
+    if (!url) return res.status(400).json({ error: 'Укажи ссылку на сообщество VK.' });
     const parsed = parseGroup(url);
-    console.info(`[VK] add-community: validating ${parsed.slug}`);
-    const groups = await vk('groups.getById', token, { group_ids: parsed.lookup });
-    const group = Array.isArray(groups) ? groups[0] : (groups?.groups?.[0] || groups?.[0]);
-    if (!group || !group.id) {
-      const e = new Error('VK API не нашёл сообщество по этой ссылке. Проверь адрес группы и доступ токена.');
-      e.code = 'VK_GROUP_NOT_FOUND'; throw e;
+    let group = null;
+    if (token) {
+      if (!ENCRYPTION_KEY || ENCRYPTION_KEY.length < 32) return res.status(503).json({ error: 'Не настроен ENCRYPTION_KEY на хостинге.' });
+      console.info(`[VK] add-community: validating ${parsed.slug}`);
+      const groups = await vk('groups.getById', token, { group_ids: parsed.lookup });
+      group = Array.isArray(groups) ? groups[0] : (groups?.groups?.[0] || groups?.[0]);
+      if (!group || !group.id) { const e = new Error('VK API не нашёл сообщество по этой ссылке. Проверь адрес группы и токен.'); e.code = 'VK_GROUP_NOT_FOUND'; throw e; }
+    } else {
+      const numeric = parsed.lookup.match(/^(?:club|public)?(\d+)$/i);
+      if (!numeric) return res.status(400).json({ error: 'Без API-токена укажи числовую ссылку вида https://vk.com/club123456 или public123456. Либо добавь токен позже в настройках сообщества.' });
+      group = { id: Number(numeric[1]), name: `Сообщество ${numeric[1]}`, screen_name: parsed.slug };
     }
     const db = readDb();
     if (db.communities.some(c => Number(c.groupId) === Number(group.id))) return res.status(409).json({ error: 'Это сообщество уже добавлено.' });
     const item = { id: crypto.randomUUID(), name: group.name, url: `https://vk.com/${group.screen_name || parsed.slug}`, groupId: group.id,
-      token: encrypt(token), lastPostAt: null, lastPostText: '', lastPostSource: null, queuedCount: 0, nextPostAt: null, checkedAt: null, error: null };
+      token: token ? encrypt(token) : null, tokenConfigured: Boolean(token), lastPostAt: null, lastPostText: '', lastPostSource: null, queuedCount: 0, nextPostAt: null, checkedAt: null, error: null };
     db.communities.push(item); writeDb(db);
     res.status(201).json({ community: safeCommunity(item) });
   } catch (e) {
-    // Never log or return the submitted token. Keep diagnostics limited to method, code and safe message.
     console.warn(`[VK] add-community failed (${e.code || 'APP_ERROR'}): ${String(e.message || 'unknown').slice(0, 240)}`);
     res.status(400).json({ error: e.message || 'Не удалось добавить сообщество', code: e.code || 'APP_ERROR' });
   }
+});
+app.put('/api/communities/:id/token', requireEditor, async (req, res) => {
+  try {
+    const token = String(req.body.token || '').trim();
+    if (!token) return res.status(400).json({ error: 'Введи токен сообщества.' });
+    if (!ENCRYPTION_KEY || ENCRYPTION_KEY.length < 32) return res.status(503).json({ error: 'Не настроен ENCRYPTION_KEY на хостинге.' });
+    const db = readDb(); const community = db.communities.find(c => c.id === req.params.id);
+    if (!community) return res.status(404).json({ error: 'Сообщество не найдено.' });
+    const groups = await vk('groups.getById', token, { group_ids: String(community.groupId) });
+    const group = Array.isArray(groups) ? groups[0] : (groups?.groups?.[0] || groups?.[0]);
+    if (!group || Number(group.id) !== Number(community.groupId)) return res.status(400).json({ error: 'Токен не подтвердил доступ к этому сообществу.' });
+    community.token = encrypt(token); community.tokenConfigured = true; writeDb(db);
+    res.json({ ok: true, community: safeCommunity(community) });
+  } catch (e) { res.status(400).json({ error: e.message || 'Не удалось сохранить токен.' }); }
 });
 app.get('/api/communities/:id/backup', requireEditor, (req, res) => {
   const community = readDb().communities.find(c => c.id === req.params.id);
